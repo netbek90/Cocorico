@@ -18,11 +18,8 @@ class Node:
     lat: float
     lon: float
 
-    def distance_to(self, other: 'Node') -> float:
-        """Расстояние до другого узла в км - ПРАВИЛЬНАЯ ФОРМУЛА"""
-        if self.id == other.id:
-            return 0.0
-
+    def distance_orthodromic(self, other: 'Node') -> float:
+        """Ортодромическое расстояние (по большому кругу) - ИСПРАВЛЕННАЯ ФОРМУЛА"""
         # Конвертируем в радианы
         lat1 = math.radians(self.lat)
         lon1 = math.radians(self.lon)
@@ -45,11 +42,68 @@ class Node:
         c = 2 * math.asin(math.sqrt(a))
 
         # Радиус Земли в км
-        return 6371.0 * c
+        R = 6371.0
+        return R * c
+
+    def distance_loxodromic(self, other: 'Node') -> float:
+        """
+        Локсодромическое расстояние (по линии постоянного курса)
+        Для двух точек на одной широте это просто расстояние по параллели
+        """
+        # Если точки на одной широте
+        if abs(self.lat - other.lat) < 0.0001:
+            R = 6371.0  # Радиус Земли в км
+            # Разница долгот (в радианах)
+            delta_lon = math.radians(abs(self.lon - other.lon))
+            if delta_lon > math.pi:
+                delta_lon = 2 * math.pi - delta_lon
+
+            # Радиус параллели на данной широте
+            r = R * math.cos(math.radians(self.lat))
+
+            # Расстояние по параллели
+            return abs(r * delta_lon)
+        else:
+            # Для точек на разных широтах используем более сложную формулу
+            return self._loxodromic_distance_complex(other)
+
+    def _loxodromic_distance_complex(self, other: 'Node') -> float:
+        """Локсодромическое расстояние для точек на разных широтах"""
+        R = 6371.0  # Радиус Земли в км
+
+        lat1 = math.radians(self.lat)
+        lat2 = math.radians(other.lat)
+        lon1 = math.radians(self.lon)
+        lon2 = math.radians(other.lon)
+
+        # Разница долгот
+        delta_lon = lon2 - lon1
+        if abs(delta_lon) > math.pi:
+            if delta_lon > 0:
+                delta_lon = -(2 * math.pi - delta_lon)
+            else:
+                delta_lon = 2 * math.pi + delta_lon
+
+        # Если точки на одном меридиане, локсодромия = ортодромия
+        if abs(delta_lon) < 0.0001:
+            return R * abs(lat2 - lat1)
+
+        # Вычисляем меркаторские широты
+        y1 = math.log(math.tan(math.pi / 4 + lat1 / 2))
+        y2 = math.log(math.tan(math.pi / 4 + lat2 / 2))
+
+        # Угол локсодромии
+        course = math.atan2(delta_lon, y2 - y1)
+
+        # Расстояние локсодромии
+        return R * abs(lat2 - lat1) / abs(math.cos(course))
+
+    def distance_to(self, other: 'Node') -> float:
+        """Алиас для ортодромического расстояния"""
+        return self.distance_orthodromic(other)
 
     def __repr__(self):
         return f"Node{self.id}({self.lat:.2f}°, {self.lon:.2f}°)"
-
 
 class SimpleGridGraph:
     """Простой граф на основе сетки"""
