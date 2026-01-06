@@ -10,10 +10,43 @@ from dataclasses import dataclass
 import heapq
 import time
 
+from core.edge_calc import EdgeCalculator, EdgeWeight
+from core.physics_engine import WeatherConditions, PhysicsEngine
+from core.vessel_models import Vessel
+
 
 @dataclass
+class OceanNode:
+    """Узел графа океана с погодными условиями"""
+    id: int
+    lat: float
+    lon: float
+    weather: Optional[WeatherConditions] = None
+    is_land: bool = False  # Флаг суши (можно использовать для препятствий)
+
+    def __post_init__(self):
+        self.lat_rad = math.radians(self.lat)
+        self.lon_rad = math.radians(self.lon)
+
+    def distance_to(self, other: 'OceanNode') -> float:
+        """Расстояние до другого узла (км)"""
+        # Формула гаверсинусов
+        dlat = other.lat_rad - self.lat_rad
+        dlon = other.lon_rad - self.lon_rad
+
+        a = (math.sin(dlat / 2) ** 2 +
+             math.cos(self.lat_rad) * math.cos(other.lat_rad) *
+             math.sin(dlon / 2) ** 2)
+        c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+        return 6371.0 * c
+
+    def __repr__(self):
+        return f"Node{self.id}({self.lat:.2f}°, {self.lon:.2f}°)"
+
+
 class Node:
-    """Простой узел графа"""
+    """to be revieved"""
     id: int
     lat: float
     lon: float
@@ -399,4 +432,355 @@ class SimpleGridGraph:
 
         print(f"Мин. расстояние:   {min_dist:.2f} км")
         print(f"Макс. расстояние:  {max_dist:.2f} км")
+        print("=" * 60)
+
+
+class DynamicOceanGraph:
+    """Динамический граф океана с учетом погодных условий"""
+
+    def __init__(self,
+                 lat_min: float = 25.0,
+                 lat_max: float = 35.0,
+                 lon_min: float = -55.0,
+                 lon_max: float = -45.0,
+                 resolution: float = 0.2):
+        """
+        Создает граф океана
+
+        Args:
+            lat_min, lat_max: границы по широте
+            lon_min, lon_max: границы по долготе
+            resolution: шаг сетки (градусы)
+        """
+        print(f"Создание динамического графа...")
+        print(f"Область: {lat_min}°-{lat_max}° с.ш., {lon_min}°-{lon_max}° в.д.")
+        print(f"Разрешение: {resolution}°")
+
+        self.lat_min = lat_min
+        self.lat_max = lat_max
+        self.lon_min = lon_min
+        self.lon_max = lon_max
+        self.resolution = resolution
+
+        # Размеры сетки
+        self.lat_size = int((lat_max - lat_min) / resolution) + 1
+        self.lon_size = int((lon_max - lon_min) / resolution) + 1
+
+        print(f"Сетка: {self.lat_size}×{self.lon_size} = {self.lat_size * self.lon_size} узлов")
+
+        # Структуры данных
+        self.nodes: List[OceanNode] = []
+        self.node_grid: np.ndarray = np.full((self.lat_size, self.lon_size), -1, dtype=int)
+        self.adjacency: Dict[int, List[int]] = {}  # Только связи, без весов
+        self.weather_grid: Dict[int, WeatherConditions] = {}  # Погода в узлах
+
+        # Для быстрого поиска
+        self.node_id_to_grid: Dict[int, Tuple[int, int]] = {}
+
+        # Веса ребер (зависят от судна)
+        self.edge_weights: Dict[Tuple[int, int], EdgeWeight] = {}
+
+        self._build_base_graph()
+        self._generate_random_weather()
+
+    def _build_base_graph(self):
+        """Строит базовую структуру графа (узлы и связи)"""
+        print("\nСоздание базовой структуры графа...")
+        start_time = time.time()
+
+        node_id = 0
+        for i in range(self.lat_size):
+            lat = self.lat_min + i * self.resolution
+            for j in range(self.lon_size):
+                lon = self.lon_min + j * self.resolution
+
+                # Создаем узел (пока без погоды)
+                node = OceanNode(
+                    id=node_id,
+                    lat=lat,
+                    lon=lon,
+                    weather=None,
+                    is_land=False  # Пока считаем всю область водной
+                )
+
+                self.nodes.append(node)
+                self.node_grid[i, j] = node_id
+                self.adjacency[node_id] = []
+                self.node_id_to_grid[node_id] = (i, j)
+                node_id += 1
+
+        print(f"Создано {len(self.nodes)} узлов")
+
+        # Создаем связи (8-связность)
+        directions = [
+            (0, 1), (1, 0), (0, -1), (-1, 0),  # E, N, W, S
+            (1, 1), (1, -1), (-1, 1), (-1, -1)  # NE, NW, SE, SW
+        ]
+
+        edge_count = 0
+        for i in range(self.lat_size):
+            for j in range(self.lon_size):
+                node_id = self.node_grid[i, j]
+
+                for di, dj in directions:
+                    ni, nj = i + di, j + dj
+
+                    if 0 <= ni < self.lat_size and 0 <= nj < self.lon_size:
+                        neighbor_id = self.node_grid[ni, nj]
+                        self.adjacency[node_id].append(neighbor_id)
+                        edge_count += 1
+
+        print(f"Создано {edge_count} направленных ребер")
+        print(f"Время построения: {time.time() - start_time:.2f} сек")
+
+    def _generate_random_weather(self, season: str = "summer"):
+        """Генерирует случайные погодные условия для всех узлов"""
+        print("\nГенерация случайных погодных условий...")
+
+        physics = PhysicsEngine()
+
+        for node in self.nodes:
+            weather = physics.generate_random_weather(
+                lat=node.lat,
+                lon=node.lon,
+                season=season
+            )
+            node.weather = weather
+            self.weather_grid[node.id] = weather
+
+        print(f"Погодные условия сгенерированы для {len(self.nodes)} узлов")
+
+    def update_weather(self, weather_updates: Dict[int, WeatherConditions]):
+        """Обновляет погодные условия в указанных узлах"""
+        for node_id, weather in weather_updates.items():
+            if node_id < len(self.nodes):
+                self.nodes[node_id].weather = weather
+                self.weather_grid[node_id] = weather
+
+    def calculate_edge_weights(self, vessel: Vessel):
+        """
+        Рассчитывает веса всех ребер для заданного судна
+
+        Args:
+            vessel: судно для расчета
+        """
+        print(f"\nРасчет весов ребер для судна: {vessel.name}")
+        start_time = time.time()
+
+        edge_calculator = EdgeCalculator(vessel)
+        edges_to_calculate = []
+
+        # Подготавливаем данные для пакетного расчета
+        for node_id, neighbors in self.adjacency.items():
+            node = self.nodes[node_id]
+
+            for neighbor_id in neighbors:
+                neighbor = self.nodes[neighbor_id]
+
+                edges_to_calculate.append((
+                    node_id, neighbor_id,
+                    node.lat, node.lon,
+                    neighbor.lat, neighbor.lon,
+                    node.weather, neighbor.weather
+                ))
+
+        # Пакетный расчет
+        self.edge_weights = edge_calculator.calculate_batch_weights(edges_to_calculate)
+
+        print(f"Рассчитано весов для {len(self.edge_weights)} ребер")
+        print(f"Время расчета: {time.time() - start_time:.2f} сек")
+
+        # Статистика
+        self._print_weight_statistics()
+
+    def _print_weight_statistics(self):
+        """Выводит статистику по весам ребер"""
+        if not self.edge_weights:
+            return
+
+        times = [w.time_hours for w in self.edge_weights.values()]
+        speeds = [w.effective_speed_knots for w in self.edge_weights.values()]
+
+        print("\nСтатистика весов ребер:")
+        print(f"  Среднее время: {np.mean(times):.3f} ч")
+        print(f"  Мин. время: {np.min(times):.3f} ч")
+        print(f"  Макс. время: {np.max(times):.3f} ч")
+        print(f"  Средняя скорость: {np.mean(speeds):.1f} узлов")
+        print(f"  Мин. скорость: {np.min(speeds):.1f} узлов")
+        print(f"  Макс. скорость: {np.max(speeds):.1f} узлов")
+
+    def get_node_at(self, lat: float, lon: float) -> Optional[OceanNode]:
+        """Находит узел по координатам"""
+        i = int((lat - self.lat_min) / self.resolution)
+        j = int((lon - self.lon_min) / self.resolution)
+
+        if 0 <= i < self.lat_size and 0 <= j < self.lon_size:
+            node_id = self.node_grid[i, j]
+            return self.nodes[node_id] if node_id != -1 else None
+        return None
+
+    def get_edge_weight(self, node_id1: int, node_id2: int) -> Optional[EdgeWeight]:
+        """Возвращает вес ребра между узлами"""
+        return self.edge_weights.get((node_id1, node_id2))
+
+    def find_shortest_path(self, start_lat: float, start_lon: float,
+                           end_lat: float, end_lon: float) -> Tuple[List[OceanNode], float]:
+        """
+        Находит кратчайший путь по времени
+
+        Args:
+            start_lat, start_lon: начальная точка
+            end_lat, end_lon: конечная точка
+
+        Returns:
+            (путь как список узлов, общее время в часах)
+        """
+        print(f"\nПоиск пути: ({start_lat:.2f}, {start_lon:.2f}) → ({end_lat:.2f}, {end_lon:.2f})")
+
+        # Находим узлы
+        start_node = self.get_node_at(start_lat, start_lon)
+        end_node = self.get_node_at(end_lat, end_lon)
+
+        if not start_node or not end_node:
+            print("Одна из точек вне области графа")
+            return [], float('inf')
+
+        print(f"Старт: {start_node}")
+        print(f"Финиш: {end_node}")
+
+        start_time = time.time()
+
+        # Алгоритм Дейкстры с учетом времени
+        distances = {node.id: float('inf') for node in self.nodes}
+        predecessors = {node.id: None for node in self.nodes}
+        distances[start_node.id] = 0
+
+        pq = [(0, start_node.id)]  # (время, node_id)
+        visited = set()
+
+        while pq:
+            current_time, current_id = heapq.heappop(pq)
+
+            if current_id in visited:
+                continue
+
+            visited.add(current_id)
+
+            # Если достигли цели
+            if current_id == end_node.id:
+                break
+
+            # Проверяем соседей
+            for neighbor_id in self.adjacency[current_id]:
+                if neighbor_id in visited:
+                    continue
+
+                # Получаем вес ребра (время)
+                weight = self.get_edge_weight(current_id, neighbor_id)
+                if not weight:
+                    continue
+
+                new_time = current_time + weight.time_hours
+                if new_time < distances[neighbor_id]:
+                    distances[neighbor_id] = new_time
+                    predecessors[neighbor_id] = current_id
+                    heapq.heappush(pq, (new_time, neighbor_id))
+
+        # Восстанавливаем путь
+        path_ids = []
+        current = end_node.id
+
+        while current is not None:
+            path_ids.append(current)
+            current = predecessors[current]
+
+        path_ids.reverse()
+
+        if not path_ids or path_ids[0] != start_node.id:
+            print("Путь не найден!")
+            return [], float('inf')
+
+        path = [self.nodes[node_id] for node_id in path_ids]
+        total_time = distances[end_node.id]
+
+        print(f"Найден путь из {len(path)} узлов")
+        print(f"Общее время: {total_time:.2f} ч")
+        print(f"Время поиска: {time.time() - start_time:.3f} сек")
+
+        return path, total_time
+
+    def find_path_for_vessel(self, vessel: Vessel,
+                             start_lat: float, start_lon: float,
+                             end_lat: float, end_lon: float) -> Tuple[List[OceanNode], float]:
+        """
+        Находит оптимальный путь для конкретного судна
+
+        Args:
+            vessel: судно
+            start_lat, start_lon: начальная точка
+            end_lat, end_lon: конечная точка
+
+        Returns:
+            (путь, общее время)
+        """
+        print(f"\nПоиск пути для судна: {vessel.name}")
+        print(f"Скорость судна: {vessel.cruising_speed_knots} узлов")
+
+        # Пересчитываем веса ребер для этого судна
+        self.calculate_edge_weights(vessel)
+
+        # Ищем путь
+        return self.find_shortest_path(start_lat, start_lon, end_lat, end_lon)
+
+    def compare_vessels(self, vessels: List[Vessel],
+                        start_lat: float, start_lon: float,
+                        end_lat: float, end_lon: float) -> Dict[str, Tuple[List[OceanNode], float]]:
+        """
+        Сравнивает маршруты для разных судов
+
+        Returns:
+            Словарь {vessel_name: (путь, время)}
+        """
+        results = {}
+
+        for vessel in vessels:
+            print(f"\n{'=' * 60}")
+            print(f"СУДНО: {vessel.name}")
+            print(f"{'=' * 60}")
+
+            path, time_hours = self.find_path_for_vessel(
+                vessel, start_lat, start_lon, end_lat, end_lon
+            )
+
+            results[vessel.name] = (path, time_hours)
+
+            if path:
+                distance = sum(path[i].distance_to(path[i + 1]) for i in range(len(path) - 1))
+                avg_speed = distance / time_hours if time_hours > 0 else 0
+
+                print(f"\nРезультаты для {vessel.name}:")
+                print(f"  Узлов в пути: {len(path)}")
+                print(f"  Расстояние: {distance:.1f} км")
+                print(f"  Время: {time_hours:.1f} ч")
+                print(f"  Средняя скорость: {avg_speed:.1f} км/ч ({avg_speed / 1.852:.1f} узлов)")
+
+        return results
+
+    def print_statistics(self):
+        """Выводит статистику графа"""
+        print("\n" + "=" * 60)
+        print("СТАТИСТИКА ДИНАМИЧЕСКОГО ГРАФА")
+        print("=" * 60)
+        print(f"Область:           {self.lat_min:.1f}° - {self.lat_max:.1f}° с.ш.")
+        print(f"                   {self.lon_min:.1f}° - {self.lon_max:.1f}° в.д.")
+        print(f"Разрешение:        {self.resolution}° (~{self.resolution * 111:.1f} км)")
+        print(f"Узлов:             {len(self.nodes):,}")
+        print(f"Ребер:             {sum(len(n) for n in self.adjacency.values()):,}")
+
+        if self.edge_weights:
+            avg_time = np.mean([w.time_hours for w in self.edge_weights.values()])
+            avg_speed = np.mean([w.effective_speed_knots for w in self.edge_weights.values()])
+            print(f"Среднее время ребра: {avg_time:.3f} ч")
+            print(f"Средняя скорость:    {avg_speed:.1f} узлов")
+
         print("=" * 60)
