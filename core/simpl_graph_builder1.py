@@ -9,11 +9,12 @@ import math
 from dataclasses import dataclass
 import heapq
 import time
+from datetime import datetime, timedelta
 
 from core.edge_calc import EdgeCalculator, EdgeWeight
-from core.physics_engine import WeatherConditions, PhysicsEngine
+from core.physics_engine import WeatherConditions, PhysicsEngine, WeatherForecast
 from core.vessel_models import Vessel
-
+from core.edge_calc import TimeAwareEdgeCalculator, EdgeCost
 
 @dataclass
 class OceanNode:
@@ -784,3 +785,335 @@ class DynamicOceanGraph:
             print(f"Средняя скорость:    {avg_speed:.1f} узлов")
 
         print("=" * 60)
+
+###07.01.2026
+@dataclass
+class TimeAwareNode:
+    """Узел графа с временной информацией"""
+    id: int
+    lat: float
+    lon: float
+    arrival_time: Optional[datetime] = None  # Время прибытия в узел
+
+    def __post_init__(self):
+        self.lat_rad = math.radians(self.lat)
+        self.lon_rad = math.radians(self.lon)
+
+    def distance_to(self, other: 'TimeAwareNode') -> float:
+        """Расстояние до другого узла в км"""
+        dlat = other.lat_rad - self.lat_rad
+        dlon = other.lon_rad - self.lon_rad
+
+        a = (math.sin(dlat / 2) ** 2 +
+             math.cos(self.lat_rad) * math.cos(other.lat_rad) *
+             math.sin(dlon / 2) ** 2)
+        c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+        return 6371.0 * c
+
+    def __repr__(self):
+        time_str = self.arrival_time.strftime("%H:%M") if self.arrival_time else "N/A"
+        return f"Node{self.id}({self.lat:.2f}°, {self.lon:.2f}°, {time_str})"
+
+
+class TimeOptimizedGraph:
+    """Граф с оптимизацией по времени и расходу топлива"""
+
+    def __init__(self,
+                 lat_min: float = 25.0,
+                 lat_max: float = 35.0,
+                 lon_min: float = -55.0,
+                 lon_max: float = -45.0,
+                 resolution: float = 0.2,
+                 start_time: datetime = None):
+        """
+        Args:
+            start_time: время начала маршрута
+        """
+        print(f"Создание временно-оптимизированного графа...")
+        print(f"Область: {lat_min}°-{lat_max}° с.ш., {lon_min}°-{lon_max}° в.д.")
+        print(f"Разрешение: {resolution}°")
+
+        self.lat_min = lat_min
+        self.lat_max = lat_max
+        self.lon_min = lon_min
+        self.lon_max = lon_max
+        self.resolution = resolution
+
+        # Размеры сетки
+        self.lat_size = int((lat_max - lat_min) / resolution) + 1
+        self.lon_size = int((lon_max - lon_min) / resolution) + 1
+
+        print(f"Сетка: {self.lat_size}×{self.lon_size} = {self.lat_size * self.lon_size} узлов")
+
+        # Время начала
+        self.start_time = start_time or datetime.now()
+
+        # Прогноз погоды
+        print("Генерация прогноза погоды...")
+        self.weather_forecast = WeatherForecast(self.start_time)
+        print(f"Прогноз создан на {len(self.weather_forecast.intervals)} интервалов")
+
+        # Структуры данных
+        self.nodes: List[TimeAwareNode] = []
+        self.node_grid: np.ndarray = np.full((self.lat_size, self.lon_size), -1, dtype=int)
+        self.adjacency: Dict[int, List[int]] = {}
+        self.node_id_to_grid: Dict[int, Tuple[int, int]] = {}
+
+        self._build_base_graph()
+
+    def _build_base_graph(self):
+        """Строит базовую структуру графа"""
+        print("\nСоздание базовой структуры графа...")
+        start_time = time.time()
+
+        node_id = 0
+        for i in range(self.lat_size):
+            lat = self.lat_min + i * self.resolution
+            for j in range(self.lon_size):
+                lon = self.lon_min + j * self.resolution
+
+                node = TimeAwareNode(
+                    id=node_id,
+                    lat=lat,
+                    lon=lon
+                )
+
+                self.nodes.append(node)
+                self.node_grid[i, j] = node_id
+                self.adjacency[node_id] = []
+                self.node_id_to_grid[node_id] = (i, j)
+                node_id += 1
+
+        print(f"Создано {len(self.nodes)} узлов")
+
+        # 8-связность
+        directions = [
+            (0, 1), (1, 0), (0, -1), (-1, 0),  # E, N, W, S
+            (1, 1), (1, -1), (-1, 1), (-1, -1)  # NE, NW, SE, SW
+        ]
+
+        edge_count = 0
+        for i in range(self.lat_size):
+            for j in range(self.lon_size):
+                node_id = self.node_grid[i, j]
+
+                for di, dj in directions:
+                    ni, nj = i + di, j + dj
+
+                    if 0 <= ni < self.lat_size and 0 <= nj < self.lon_size:
+                        neighbor_id = self.node_grid[ni, nj]
+                        self.adjacency[node_id].append(neighbor_id)
+                        edge_count += 1
+
+        print(f"Создано {edge_count} направленных ребер")
+        print(f"Время построения: {time.time() - start_time:.2f} сек")
+
+    def find_optimal_route(self,
+                           vessel: Vessel,
+                           start_lat: float, start_lon: float,
+                           end_lat: float, end_lon: float,
+                           time_weight: float = 1.0,
+                           fuel_weight: float = 1.0,
+                           departure_time: Optional[datetime] = None) -> Tuple[List[TimeAwareNode], Dict]:
+        """
+        Находит оптимальный маршрут с учетом времени и расхода топлива
+
+        Args:
+            vessel: судно
+            start_lat, start_lon: начальная точка
+            end_lat, end_lon: конечная точка
+            time_weight: вес времени в целевой функции
+            fuel_weight: вес топлива в целевой функции
+            departure_time: время отправления
+
+        Returns:
+            (путь, статистика)
+        """
+        print(f"\nПоиск оптимального маршрута для {vessel.name}")
+        print(f"Вес времени: {time_weight}, вес топлива: {fuel_weight}")
+
+        # Время отправления
+        if departure_time:
+            self.start_time = departure_time
+            self.weather_forecast = WeatherForecast(self.start_time)
+
+        # Находим узлы
+        start_node = self.get_node_at(start_lat, start_lon)
+        end_node = self.get_node_at(end_lat, end_lon)
+
+        if not start_node or not end_node:
+            print("Одна из точек вне области графа")
+            return [], {}
+
+        # Устанавливаем время прибытия в стартовый узел
+        start_node.arrival_time = self.start_time
+
+        print(f"Старт: {start_node}")
+        print(f"Финиш: {end_node}")
+        print(f"Время отправления: {self.start_time}")
+
+        # Создаем калькулятор ребер
+        edge_calculator = TimeAwareEdgeCalculator(vessel, self.weather_forecast)
+        edge_calculator.set_optimization_weights(time_weight, fuel_weight)
+
+        start_search_time = time.time()
+
+        # Алгоритм A* с временными метками
+        # (стоимость, время прибытия, node_id, parent_id, base_speed)
+        open_set = [(0, self.start_time, start_node.id, -1, vessel.base_speed_knots)]
+
+        # Для каждого узла храним лучшую достигнутую стоимость и время
+        g_score = {node.id: float('inf') for node in self.nodes}
+        g_score[start_node.id] = 0
+
+        arrival_times = {start_node.id: self.start_time}
+        predecessors = {start_node.id: (-1, vessel.base_speed_knots)}  # (parent_id, speed_used)
+        visited = set()
+
+        while open_set:
+            current_cost, current_time, current_id, parent_id, current_speed = heapq.heappop(open_set)
+
+            if current_id in visited:
+                continue
+
+            visited.add(current_id)
+
+            # Если достигли цели
+            if current_id == end_node.id:
+                break
+
+            current_node = self.nodes[current_id]
+            current_node.arrival_time = current_time
+
+            # Обрабатываем соседей
+            for neighbor_id in self.adjacency[current_id]:
+                if neighbor_id in visited:
+                    continue
+
+                neighbor = self.nodes[neighbor_id]
+
+                # Рассчитываем стоимость перехода
+                edge_cost = edge_calculator.calculate_edge_cost(
+                    current_node.lat, current_node.lon,
+                    neighbor.lat, neighbor.lon,
+                    current_time,
+                    current_speed  # Используем текущую скорость для оптимизации
+                )
+
+                # Время прибытия в соседа
+                arrival_time = current_time + timedelta(hours=edge_cost.time_hours)
+
+                # Новая общая стоимость
+                tentative_g = g_score[current_id] + edge_cost.total_cost
+
+                # Эвристика (расстояние до цели / максимальная скорость)
+                h = self._calculate_heuristic(neighbor, end_node, vessel.max_speed_knots)
+
+                f_score = tentative_g + h
+
+                if tentative_g < g_score[neighbor_id]:
+                    g_score[neighbor_id] = tentative_g
+                    arrival_times[neighbor_id] = arrival_time
+                    predecessors[neighbor_id] = (current_id, edge_cost.base_speed_knots)
+
+                    heapq.heappush(open_set,
+                                   (f_score, arrival_time, neighbor_id,
+                                    current_id, edge_cost.base_speed_knots))
+
+        # Восстанавливаем путь
+        path_nodes = []
+        speeds_used = []
+        edge_costs = []
+
+        current = end_node.id
+        while current != -1:
+            node = self.nodes[current]
+            parent_id, speed = predecessors.get(current, (-1, vessel.base_speed_knots))
+
+            path_nodes.append(node)
+            speeds_used.append(speed)
+
+            if parent_id != -1:
+                # Рассчитываем стоимость ребра для статистики
+                parent_node = self.nodes[parent_id]
+                arrival_time = arrival_times.get(parent_id, self.start_time)
+
+                cost = edge_calculator.calculate_edge_cost(
+                    parent_node.lat, parent_node.lon,
+                    node.lat, node.lon,
+                    arrival_time,
+                    speed
+                )
+                edge_costs.append(cost)
+
+            current = parent_id
+
+        path_nodes.reverse()
+        speeds_used.reverse()
+        edge_costs.reverse()
+
+        if not path_nodes or path_nodes[0].id != start_node.id:
+            print("Путь не найден!")
+            return [], {}
+
+        # Расчет статистики
+        total_time = sum(cost.time_hours for cost in edge_costs)
+        total_fuel = sum(cost.fuel_consumed for cost in edge_costs)
+
+        # ИСПРАВЛЕННЫЙ РАСЧЕТ РАССТОЯНИЯ
+        total_distance = sum(path_nodes[i].distance_to(path_nodes[i + 1])
+                             for i in range(len(path_nodes) - 1))
+
+        stats = {
+            'total_time_hours': total_time,
+            'total_fuel_tons': total_fuel,
+            'total_distance_km': total_distance,
+            'avg_speed_knots': total_distance / (total_time * 1.852) if total_time > 0 else 0,
+            'fuel_per_km': total_fuel / total_distance if total_distance > 0 else 0,
+            'arrival_time': arrival_times.get(end_node.id),
+            'num_nodes': len(path_nodes),
+            'search_time_seconds': time.time() - start_search_time,
+            'edge_costs': edge_costs  # Добавляем для отладки
+        }
+
+        print(f"\n✓ Маршрут найден!")
+        print(f"  Узлов: {len(path_nodes)}")
+        print(f"  Общее время: {total_time:.2f} ч")
+        print(f"  Расход топлива: {total_fuel:.3f} т")
+        print(f"  Расстояние: {total_distance:.1f} км")
+        print(f"  Средняя скорость: {stats['avg_speed_knots']:.1f} узлов")
+        print(f"  Время прибытия: {stats['arrival_time']}")
+        print(f"  Время поиска: {stats['search_time_seconds']:.3f} сек")
+
+
+        # Расчет статистики
+        total_time = sum(cost.time_hours for cost in edge_costs)
+        total_fuel = sum(cost.fuel_consumed for cost in edge_costs)
+
+        # ИСПРАВЛЕННЫЙ РАСЧЕТ РАССТОЯНИЯ
+        total_distance = sum(path_nodes[i].distance_to(path_nodes[i + 1])
+                             for i in range(len(path_nodes) - 1))
+
+        stats = {
+            'total_time_hours': total_time,
+            'total_fuel_tons': total_fuel,
+            'total_distance_km': total_distance,
+            'avg_speed_knots': total_distance / (total_time * 1.852) if total_time > 0 else 0,
+            'fuel_per_km': total_fuel / total_distance if total_distance > 0 else 0,
+            'arrival_time': arrival_times.get(end_node.id),
+            'num_nodes': len(path_nodes),
+            'search_time_seconds': time.time() - start_search_time,
+            'edge_costs': edge_costs  # Добавляем для отладки
+        }
+
+        print(f"\n✓ Маршрут найден!")
+        print(f"  Узлов: {len(path_nodes)}")
+        print(f"  Общее время: {total_time:.2f} ч")
+        print(f"  Расход топлива: {total_fuel:.3f} т")
+        print(f"  Расстояние: {total_distance:.1f} км")
+        print(f"  Средняя скорость: {stats['avg_speed_knots']:.1f} узлов")
+        print(f"  Время прибытия: {stats['arrival_time']}")
+        print(f"  Время поиска: {stats['search_time_seconds']:.3f} сек")
+
+        return path_nodes, stats
